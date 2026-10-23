@@ -22,9 +22,11 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -36,6 +38,7 @@ import (
 	"github.com/velero-io/velero/pkg/kuberesource"
 	"github.com/velero-io/velero/pkg/plugin/velero"
 	velerotest "github.com/velero-io/velero/pkg/test"
+	"github.com/velero-io/velero/pkg/util/csi"
 )
 
 func TestVSExecutePreservesGroupMembersDuringFinalization(t *testing.T) {
@@ -58,6 +61,44 @@ func TestVSExecutePreservesGroupMembersDuringFinalization(t *testing.T) {
 			require.NoError(t, client.Get(t.Context(), crclient.ObjectKeyFromObject(vs), &snapshotv1api.VolumeSnapshot{}))
 		})
 	}
+}
+
+func TestVSExecuteStoresVGSCOfGroupMembers(t *testing.T) {
+	backup := builder.ForBackup("velero", "backup").ObjectMeta(builder.WithUID("backup-uid")).Phase(velerov1api.BackupPhaseInProgress).Result()
+	vs := builder.ForVolumeSnapshot("app", "vs").Status().BoundVolumeSnapshotContentName("vsc").Result()
+	vs.Status.VolumeGroupSnapshotName = ptr.To("group")
+	vsc := builder.ForVolumeSnapshotContent("vsc").Result()
+	vgs := &volumegroupsnapshotv1.VolumeGroupSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "group", Namespace: "app"},
+		Status:     &volumegroupsnapshotv1.VolumeGroupSnapshotStatus{BoundVolumeGroupSnapshotContentName: ptr.To("vgsc")},
+	}
+	vgsc := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "vgsc", Annotations: map[string]string{
+			csi.VGSCDeletionSecretNameAnnotation:      "secret",
+			csi.VGSCDeletionSecretNamespaceAnnotation: "secret-ns",
+		}},
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vs)
+	require.NoError(t, err)
+
+	t.Run("group member", func(t *testing.T) {
+		client := velerotest.NewFakeControllerRuntimeClientWithVGS(t, vs, vsc, vgs, vgsc)
+		action := &volumeSnapshotBackupItemAction{log: velerotest.NewLogger(), crClient: client}
+		_, additionalItems, _, itemsToUpdate, err := action.Execute(&unstructured.Unstructured{Object: obj}, backup)
+		require.NoError(t, err)
+		require.Contains(t, additionalItems, velero.ResourceIdentifier{GroupResource: kuberesource.VolumeGroupSnapshotContents, Name: "vgsc"})
+		require.Contains(t, additionalItems, velero.ResourceIdentifier{GroupResource: kuberesource.Secrets, Namespace: "secret-ns", Name: "secret"})
+		require.Contains(t, itemsToUpdate, velero.ResourceIdentifier{GroupResource: kuberesource.VolumeGroupSnapshotContents, Name: "vgsc"})
+	})
+
+	t.Run("group content not bound", func(t *testing.T) {
+		unbound := vgs.DeepCopy()
+		unbound.Status.BoundVolumeGroupSnapshotContentName = nil
+		client := velerotest.NewFakeControllerRuntimeClientWithVGS(t, vs, vsc, unbound)
+		action := &volumeSnapshotBackupItemAction{log: velerotest.NewLogger(), crClient: client}
+		_, _, _, _, err := action.Execute(&unstructured.Unstructured{Object: obj}, backup)
+		require.ErrorContains(t, err, "no bound VolumeGroupSnapshotContent")
+	})
 }
 
 func TestVSExecute(t *testing.T) {

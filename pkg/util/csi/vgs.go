@@ -110,6 +110,14 @@ func fromUnstructured(u *unstructured.Unstructured, out any) error {
 	return nil
 }
 
+// VolumeGroupSnapshotContent annotations holding the secret that external-snapshotter
+// passes to DeleteVolumeGroupSnapshot.
+// https://github.com/kubernetes-csi/external-snapshotter/blob/master/pkg/utils/util.go
+const (
+	VGSCDeletionSecretNameAnnotation      = "groupsnapshot.storage.kubernetes.io/deletion-secret-name"      // #nosec G101
+	VGSCDeletionSecretNamespaceAnnotation = "groupsnapshot.storage.kubernetes.io/deletion-secret-namespace" // #nosec G101
+)
+
 // ---- VolumeGroupSnapshotClass (cluster-scoped) ----
 
 // ListVGSClasses lists all VolumeGroupSnapshotClasses served by the cluster.

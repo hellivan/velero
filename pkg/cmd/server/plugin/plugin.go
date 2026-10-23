@@ -170,6 +170,10 @@ func NewCommand(f client.Factory) *cobra.Command {
 					"velero.io/csi-volumesnapshotclass-restorer",
 					newVolumeSnapshotClassRestoreItemAction,
 				).
+				RegisterRestoreItemActionV2(
+					"velero.io/csi-volumegroupsnapshotcontent-restorer",
+					newVolumeGroupSnapshotContentRestoreItemAction,
+				).
 				RegisterItemBlockAction(
 					"velero.io/pvc",
 					newPVCItemBlockAction(f),
@@ -439,6 +443,10 @@ func newVolumeSnapshotContentRestoreItemAction(f client.Factory) plugincommon.Ha
 
 func newVolumeSnapshotClassRestoreItemAction(logger logrus.FieldLogger) (any, error) {
 	return csiria.NewVolumeSnapshotClassRestoreItemAction(logger)
+}
+
+func newVolumeGroupSnapshotContentRestoreItemAction(logger logrus.FieldLogger) (any, error) {
+	return csiria.NewVolumeGroupSnapshotContentRestoreItemAction(logger)
 }
 
 // ItemBlockAction plugins

@@ -132,6 +132,15 @@ func (p *volumeSnapshotBackupItemAction) Execute(
 
 	annotations := make(map[string]string)
 
+	// The group content holds the group handle and the complete member list.
+	// Deleting the backup needs it, because members can only be deleted
+	// through their group.
+	vgscItems, vgscName, err := p.getVGSCAdditionalItems(ctx, vs)
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+	additionalItems = append(additionalItems, vgscItems...)
+
 	if vsc != nil {
 		// when we are backing up VolumeSnapshots created outside of velero, we
 		// will not await VolumeSnapshot reconciliation and in this case
@@ -251,9 +260,59 @@ func (p *volumeSnapshotBackupItemAction) Execute(
 			Name:          vsc.Name,
 		},
 	}
+	if vgscName != "" {
+		// Store the final state of the group content, like it is done for the VSC.
+		itemToUpdate = append(itemToUpdate, velero.ResourceIdentifier{
+			GroupResource: kuberesource.VolumeGroupSnapshotContents,
+			Name:          vgscName,
+		})
+	}
 
 	return &unstructured.Unstructured{Object: vsMap},
 		additionalItems, operationID, itemToUpdate, nil
+}
+
+// getVGSCAdditionalItems returns the VolumeGroupSnapshotContent of the group the
+// VolumeSnapshot is a member of, and the secret used to delete it, if any.
+// It returns nothing for VolumeSnapshots that are not group members.
+func (p *volumeSnapshotBackupItemAction) getVGSCAdditionalItems(
+	ctx context.Context,
+	vs *snapshotv1api.VolumeSnapshot,
+) ([]velero.ResourceIdentifier, string, error) {
+	if vs.Status == nil || vs.Status.VolumeGroupSnapshotName == nil {
+		return nil, "", nil
+	}
+
+	vgs, err := csi.GetVGS(ctx, p.crClient, vs.Namespace, *vs.Status.VolumeGroupSnapshotName)
+	if err != nil {
+		return nil, "", errors.Wrapf(err, "failed to get VolumeGroupSnapshot %s/%s of VolumeSnapshot %s",
+			vs.Namespace, *vs.Status.VolumeGroupSnapshotName, vs.Name)
+	}
+	if vgs.Status == nil || vgs.Status.BoundVolumeGroupSnapshotContentName == nil {
+		return nil, "", errors.Errorf("VolumeGroupSnapshot %s/%s has no bound VolumeGroupSnapshotContent",
+			vgs.Namespace, vgs.Name)
+	}
+
+	vgsc, err := csi.GetVGSC(ctx, p.crClient, *vgs.Status.BoundVolumeGroupSnapshotContentName)
+	if err != nil {
+		return nil, "", errors.Wrapf(err, "failed to get VolumeGroupSnapshotContent %s",
+			*vgs.Status.BoundVolumeGroupSnapshotContentName)
+	}
+
+	items := []velero.ResourceIdentifier{{
+		GroupResource: kuberesource.VolumeGroupSnapshotContents,
+		Name:          vgsc.Name,
+	}}
+	secretName := vgsc.Annotations[csi.VGSCDeletionSecretNameAnnotation]
+	secretNamespace := vgsc.Annotations[csi.VGSCDeletionSecretNamespaceAnnotation]
+	if secretName != "" && secretNamespace != "" {
+		items = append(items, velero.ResourceIdentifier{
+			GroupResource: kuberesource.Secrets,
+			Name:          secretName,
+			Namespace:     secretNamespace,
+		})
+	}
+	return items, vgsc.Name, nil
 }
 
 // Name returns the plugin's name.
