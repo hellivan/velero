@@ -80,6 +80,14 @@ func (p *volumeSnapshotContentDeleteItemAction) Execute(
 		return nil
 	}
 
+	// Members of a group snapshot must not be deleted individually, the
+	// VolumeGroupSnapshotContent delete action removes the whole group.
+	if snapCont.Status != nil && snapCont.Status.VolumeGroupSnapshotHandle != nil {
+		p.log.Infof("VolumeSnapshotContent %s is a member of group snapshot %s, it is deleted with its group",
+			snapCont.Name, *snapCont.Status.VolumeGroupSnapshotHandle)
+		return nil
+	}
+
 	p.log.Infof("Deleting VolumeSnapshotContent %s", snapCont.Name)
 
 	// Try to delete the original VSC from the cluster first.

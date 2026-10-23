@@ -448,3 +448,25 @@ func boolPtr(b bool) *bool {
 func stringPtr(s string) *string {
 	return &s
 }
+
+func TestVSCExecute_SkipsGroupMembers(t *testing.T) {
+	handle := "snap"
+	groupHandle := "group"
+	vsc := builder.ForVolumeSnapshotContent("member").
+		ObjectMeta(builder.WithLabelsMap(map[string]string{velerov1api.BackupNameLabel: "backup"})).
+		Status(&snapshotv1api.VolumeSnapshotContentStatus{SnapshotHandle: &handle, VolumeGroupSnapshotHandle: &groupHandle}).
+		Result()
+	vscMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vsc)
+	require.NoError(t, err)
+
+	events := []string{}
+	p := volumeSnapshotContentDeleteItemAction{
+		log:      logrus.StandardLogger(),
+		crClient: &fakeClientWithCallTracking{Client: velerotest.NewFakeControllerRuntimeClient(t), events: &events},
+	}
+	require.NoError(t, p.Execute(&velero.DeleteItemActionExecuteInput{
+		Item:   &unstructured.Unstructured{Object: vscMap},
+		Backup: builder.ForBackup("velero", "backup").Result(),
+	}))
+	require.Empty(t, events)
+}

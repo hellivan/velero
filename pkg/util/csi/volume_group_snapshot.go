@@ -18,13 +18,19 @@ package csi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"time"
 
 	"github.com/cockroachdb/errors"
+	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
+	corev1api "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubeerrs "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -213,4 +219,207 @@ func setPolicyAndDeleteVGSC(ctx context.Context, client crclient.Client, content
 		return errors.Wrapf(err, "deleting VolumeGroupSnapshotContent %s", contentName)
 	}
 	return nil
+}
+
+// VGSCBoundProtectionFinalizer is added by the snapshot controller to bound
+// VolumeGroupSnapshotContents. It is never added to unbound contents, but the
+// CSI sidecar only calls DeleteVolumeGroupSnapshot for contents being deleted
+// that still carry it.
+const VGSCBoundProtectionFinalizer = "groupsnapshot.storage.kubernetes.io/volumegroupsnapshotcontent-bound-protection"
+
+const defaultGroupSnapshotDeletionTimeout = 10 * time.Minute
+
+var groupSnapshotDeletionPollInterval = time.Second
+
+// GroupSnapshotDeletion describes a group snapshot on the storage backend that
+// has to be deleted.
+type GroupSnapshotDeletion struct {
+	Driver string
+	// GroupHandle is the CSI group_snapshot_id.
+	GroupHandle string
+	// SnapshotHandles must contain the CSI snapshot_id of every member of the group.
+	SnapshotHandles []string
+	// Annotations are copied to the temporary content, they hold the deletion secret.
+	Annotations map[string]string
+	// ClassName is the VolumeGroupSnapshotClass of the original content. The CSI
+	// sidecar reads the credentials for importing the group from its parameters.
+	ClassName string
+}
+
+// DeleteBackendGroupSnapshot deletes a group snapshot, including all its members, from
+// the storage backend. Members of a group must not be deleted individually, the
+// group is deleted by deleting a pre-provisioned VolumeGroupSnapshotContent with
+// DeletionPolicy Delete, which makes the CSI sidecar call DeleteVolumeGroupSnapshot.
+// The call is idempotent. A zero timeout selects a default.
+func DeleteBackendGroupSnapshot(
+	ctx context.Context,
+	client crclient.Client,
+	group GroupSnapshotDeletion,
+	timeout time.Duration,
+	log logrus.FieldLogger,
+) error {
+	if group.Driver == "" || group.GroupHandle == "" || len(group.SnapshotHandles) == 0 {
+		return errors.Errorf("incomplete group snapshot, driver %q, group handle %q, %d snapshot handles",
+			group.Driver, group.GroupHandle, len(group.SnapshotHandles))
+	}
+	if timeout <= 0 {
+		timeout = defaultGroupSnapshotDeletionTimeout
+	}
+
+	// The name only depends on the group, so a retry finds the content left by a previous attempt.
+	hash := sha256.Sum256([]byte(group.GroupHandle))
+	name := "velero-vgsc-delete-" + hex.EncodeToString(hash[:])[:24]
+	log = log.WithField("volumeGroupSnapshotContent", name)
+
+	className, err := groupSnapshotClassForDeletion(ctx, client, group, log)
+	if err != nil {
+		return err
+	}
+
+	content := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Annotations: group.Annotations,
+			Finalizers:  []string{VGSCBoundProtectionFinalizer},
+		},
+		Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
+			DeletionPolicy: snapshotv1.VolumeSnapshotContentDelete,
+			Driver:         group.Driver,
+			// Required by the CRD. The content is not bound to any VolumeGroupSnapshot.
+			VolumeGroupSnapshotRef: corev1api.ObjectReference{
+				Kind:      "VolumeGroupSnapshot",
+				Namespace: "ns-" + name,
+				Name:      "name-" + name,
+			},
+			Source: volumegroupsnapshotv1.VolumeGroupSnapshotContentSource{
+				GroupSnapshotHandles: &volumegroupsnapshotv1.GroupSnapshotHandles{
+					VolumeGroupSnapshotHandle: group.GroupHandle,
+					VolumeSnapshotHandles:     group.SnapshotHandles,
+				},
+			},
+		},
+	}
+	if className != "" {
+		content.Spec.VolumeGroupSnapshotClassName = &className
+	}
+	if _, err := CreateVGSC(ctx, client, content); err != nil && !apierrors.IsAlreadyExists(err) {
+		return errors.Wrapf(err, "creating VolumeGroupSnapshotContent %s", name)
+	}
+	log.Infof("Created temporary VolumeGroupSnapshotContent with DeletionPolicy=Delete for group snapshot %s", group.GroupHandle)
+
+	// The sidecar only deletes the group on the backend once it has set the handle in the status.
+	err = wait.PollUntilContextTimeout(ctx, groupSnapshotDeletionPollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+		current, err := GetVGSC(ctx, client, name)
+		if err != nil {
+			return false, err
+		}
+		return current.Status != nil && current.Status.VolumeGroupSnapshotHandle != nil, nil
+	})
+	if err != nil {
+		// Do not leave a content behind that would later delete the group unexpectedly.
+		abandonVGSC(ctx, client, name, log)
+		return errors.Wrapf(err, "waiting for VolumeGroupSnapshotContent %s to be synced by the CSI driver", name)
+	}
+
+	if err := DeleteVGSC(ctx, client, name); err != nil && !apierrors.IsNotFound(err) {
+		return errors.Wrapf(err, "deleting VolumeGroupSnapshotContent %s", name)
+	}
+	err = wait.PollUntilContextTimeout(ctx, groupSnapshotDeletionPollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+		_, err := GetVGSC(ctx, client, name)
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	})
+	if err != nil {
+		return errors.Wrapf(err, "waiting for VolumeGroupSnapshotContent %s to be deleted by the CSI driver", name)
+	}
+
+	log.Infof("Deleted group snapshot %s from the storage backend", group.GroupHandle)
+	return nil
+}
+
+// groupSnapshotClassForDeletion returns the class to set on the temporary content.
+// If the class is set, the CSI sidecar must be able to read it, otherwise the
+// content is never synced. A class that no longer exists or belongs to another
+// driver is therefore left out, the import then runs without credentials.
+func groupSnapshotClassForDeletion(ctx context.Context, client crclient.Client, group GroupSnapshotDeletion,
+	log logrus.FieldLogger) (string, error) {
+	if group.ClassName == "" {
+		return "", nil
+	}
+	class, err := GetVGSClass(ctx, client, group.ClassName)
+	if apierrors.IsNotFound(err) {
+		log.Warnf("VolumeGroupSnapshotClass %s no longer exists, deleting group snapshot %s without its credentials",
+			group.ClassName, group.GroupHandle)
+		return "", nil
+	}
+	if err != nil {
+		return "", errors.Wrapf(err, "getting VolumeGroupSnapshotClass %s", group.ClassName)
+	}
+	if class.Driver != group.Driver {
+		log.Warnf("VolumeGroupSnapshotClass %s now belongs to driver %s instead of %s, deleting group snapshot %s without its credentials",
+			group.ClassName, class.Driver, group.Driver, group.GroupHandle)
+		return "", nil
+	}
+	return group.ClassName, nil
+}
+
+// abandonVGSC removes a temporary content without deleting the group snapshot on the backend.
+func abandonVGSC(ctx context.Context, client crclient.Client, name string, log logrus.FieldLogger) {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		content, err := GetVGSC(ctx, client, name)
+		if err != nil {
+			return err
+		}
+		content.Finalizers = nil
+		content.Spec.DeletionPolicy = snapshotv1.VolumeSnapshotContentRetain
+		_, err = UpdateVGSC(ctx, client, content)
+		return err
+	})
+	if err == nil {
+		err = DeleteVGSC(ctx, client, name)
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		log.WithError(err).Warnf("Failed to remove temporary VolumeGroupSnapshotContent %s", name)
+	}
+}
+
+// GroupSnapshotDeletionFromContent builds the group snapshot to delete from a
+// VolumeGroupSnapshotContent, usually the one stored in a backup.
+func GroupSnapshotDeletionFromContent(content *volumegroupsnapshotv1.VolumeGroupSnapshotContent) GroupSnapshotDeletion {
+	group := GroupSnapshotDeletion{Driver: content.Spec.Driver}
+	if content.Spec.VolumeGroupSnapshotClassName != nil {
+		group.ClassName = *content.Spec.VolumeGroupSnapshotClassName
+	}
+
+	if content.Status != nil {
+		if content.Status.VolumeGroupSnapshotHandle != nil {
+			group.GroupHandle = *content.Status.VolumeGroupSnapshotHandle
+		}
+		for _, info := range content.Status.VolumeSnapshotInfoList {
+			if info.SnapshotHandle != "" {
+				group.SnapshotHandles = append(group.SnapshotHandles, info.SnapshotHandle)
+			}
+		}
+	}
+	// Pre-provisioned contents only have the handles in their spec.
+	if handles := content.Spec.Source.GroupSnapshotHandles; handles != nil {
+		if group.GroupHandle == "" {
+			group.GroupHandle = handles.VolumeGroupSnapshotHandle
+		}
+		if len(group.SnapshotHandles) == 0 {
+			group.SnapshotHandles = handles.VolumeSnapshotHandles
+		}
+	}
+
+	for _, key := range []string{VGSCDeletionSecretNameAnnotation, VGSCDeletionSecretNamespaceAnnotation} {
+		if value, ok := content.Annotations[key]; ok {
+			if group.Annotations == nil {
+				group.Annotations = map[string]string{}
+			}
+			group.Annotations[key] = value
+		}
+	}
+	return group
 }

@@ -138,6 +138,10 @@ func NewCommand(f client.Factory) *cobra.Command {
 					"velero.io/csi-volumesnapshotcontent-delete",
 					newVolumeSnapshotContentDeleteItemAction(f),
 				).
+				RegisterDeleteItemAction(
+					"velero.io/csi-volumegroupsnapshotcontent-delete",
+					newVolumeGroupSnapshotContentDeleteItemAction(f),
+				).
 				RegisterBackupItemActionV2(
 					"velero.io/csi-pvc-backupper",
 					newPvcBackupItemAction(f),
@@ -425,6 +429,10 @@ func newVolumeSnapshotClassBackupItemAction(logger logrus.FieldLogger) (any, err
 
 func newVolumeSnapshotContentDeleteItemAction(f client.Factory) plugincommon.HandlerInitializer {
 	return dia.NewVolumeSnapshotContentDeleteItemAction(f)
+}
+
+func newVolumeGroupSnapshotContentDeleteItemAction(f client.Factory) plugincommon.HandlerInitializer {
+	return dia.NewVolumeGroupSnapshotContentDeleteItemAction(f)
 }
 
 // RestoreItemAction plugins

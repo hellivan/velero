@@ -19,6 +19,7 @@ package csi_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	volumegroupsnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
@@ -29,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
@@ -121,6 +123,10 @@ func TestVGSHelpersRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, classes.Items, 1)
 	require.Equal(t, "rbd.csi.ceph.com", classes.Items[0].Driver)
+
+	gotClass, err := csi.GetVGSClass(t.Context(), c, classes.Items[0].Name)
+	require.NoError(t, err)
+	require.Equal(t, "rbd.csi.ceph.com", gotClass.Driver)
 
 	// Create + Get VGS
 	created, err := csi.CreateVGS(t.Context(), c, &volumegroupsnapshotv1.VolumeGroupSnapshot{
@@ -393,4 +399,104 @@ func TestVGSHelpersAPINotAvailable(t *testing.T) {
 
 	_, err := csi.ListVGSClasses(t.Context(), c)
 	require.ErrorIs(t, err, csi.ErrVGSAPINotAvailable)
+}
+
+// sidecarClient simulates the CSI sidecar: it syncs created contents and
+// completes the deletion of contents that are being deleted.
+type sidecarClient struct {
+	crclient.Client
+	synced  bool
+	deleted []string
+	// classNames records spec.volumeGroupSnapshotClassName of created contents, "" if unset.
+	classNames []string
+}
+
+func (c *sidecarClient) Create(ctx context.Context, obj crclient.Object, opts ...crclient.CreateOption) error {
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		className, _, _ := unstructured.NestedString(u.Object, "spec", "volumeGroupSnapshotClassName")
+		c.classNames = append(c.classNames, className)
+		if c.synced {
+			_ = unstructured.SetNestedField(u.Object, "group-handle", "status", "volumeGroupSnapshotHandle")
+		}
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *sidecarClient) Delete(ctx context.Context, obj crclient.Object, opts ...crclient.DeleteOption) error {
+	c.deleted = append(c.deleted, obj.GetName())
+	current := obj.DeepCopyObject().(crclient.Object)
+	if err := c.Client.Get(ctx, crclient.ObjectKeyFromObject(obj), current); err != nil {
+		return err
+	}
+	current.SetFinalizers(nil)
+	if err := c.Client.Update(ctx, current); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, current, opts...)
+}
+
+func TestDeleteBackendGroupSnapshot(t *testing.T) {
+	group := csi.GroupSnapshotDeletion{Driver: "drv", GroupHandle: "group-handle", SnapshotHandles: []string{"s1", "s2"}}
+	defer csi.SetGroupSnapshotDeletionPollInterval(10 * time.Millisecond)()
+
+	t.Run("incomplete group is rejected", func(t *testing.T) {
+		c := &sidecarClient{Client: velerotest.NewFakeControllerRuntimeClientWithVGS(t)}
+		err := csi.DeleteBackendGroupSnapshot(t.Context(), c, csi.GroupSnapshotDeletion{Driver: "drv"}, time.Second, logrus.New())
+		require.Error(t, err)
+	})
+
+	t.Run("synced content is deleted", func(t *testing.T) {
+		c := &sidecarClient{Client: velerotest.NewFakeControllerRuntimeClientWithVGS(t), synced: true}
+		require.NoError(t, csi.DeleteBackendGroupSnapshot(t.Context(), c, group, time.Second, logrus.New()))
+		require.Len(t, c.deleted, 1)
+	})
+
+	t.Run("unsynced content is abandoned without deleting the group", func(t *testing.T) {
+		c := &sidecarClient{Client: velerotest.NewFakeControllerRuntimeClientWithVGS(t)}
+		err := csi.DeleteBackendGroupSnapshot(t.Context(), c, group, 100*time.Millisecond, logrus.New())
+		require.Error(t, err)
+		_, getErr := csi.GetVGSC(t.Context(), c, c.deleted[0])
+		require.True(t, apierrors.IsNotFound(getErr))
+	})
+
+	class := func(name, driver string) *volumegroupsnapshotv1.VolumeGroupSnapshotClass {
+		return &volumegroupsnapshotv1.VolumeGroupSnapshotClass{ObjectMeta: metav1.ObjectMeta{Name: name}, Driver: driver}
+	}
+	classTests := []struct {
+		name     string
+		classes  []runtime.Object
+		expected string
+	}{
+		{name: "existing class of the driver is set", classes: []runtime.Object{class("vgs-class", "drv")}, expected: "vgs-class"},
+		{name: "missing class is left out"},
+		{name: "class of another driver is left out", classes: []runtime.Object{class("vgs-class", "other")}},
+	}
+	for _, tc := range classTests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &sidecarClient{Client: velerotest.NewFakeControllerRuntimeClientWithVGS(t, tc.classes...), synced: true}
+			withClass := group
+			withClass.ClassName = "vgs-class"
+			require.NoError(t, csi.DeleteBackendGroupSnapshot(t.Context(), c, withClass, time.Second, logrus.New()))
+			require.Equal(t, []string{tc.expected}, c.classNames)
+		})
+	}
+}
+
+func TestGroupSnapshotDeletionFromContent(t *testing.T) {
+	handle := "status-handle"
+	className := "vgs-class"
+	content := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{csi.VGSCDeletionSecretNameAnnotation: "secret", "other": "x"}},
+		Spec:       volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{Driver: "drv", VolumeGroupSnapshotClassName: &className},
+		Status: &volumegroupsnapshotv1.VolumeGroupSnapshotContentStatus{
+			VolumeGroupSnapshotHandle: &handle,
+			VolumeSnapshotInfoList:    []volumegroupsnapshotv1.VolumeSnapshotInfo{{SnapshotHandle: "s1"}, {SnapshotHandle: "s2"}},
+		},
+	}
+	group := csi.GroupSnapshotDeletionFromContent(content)
+	require.Equal(t, "drv", group.Driver)
+	require.Equal(t, handle, group.GroupHandle)
+	require.Equal(t, []string{"s1", "s2"}, group.SnapshotHandles)
+	require.Equal(t, className, group.ClassName)
+	require.Equal(t, map[string]string{csi.VGSCDeletionSecretNameAnnotation: "secret"}, group.Annotations)
 }

@@ -304,8 +304,8 @@ func (r *backupDeletionReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
-	// VGS/VGSC resources are not stored in the Backup tarball, so clean them
-	// independently of whether DeleteItemActions used the tarball.
+	// VGSCs of newer backups are deleted by DeleteItemActions. Clean up live
+	// VGS/VGSC resources that may still exist, independently of the tarball.
 	if err := csi.CleanupBackupVolumeGroupSnapshots(ctx, backup, r.Client, log); err != nil {
 		log.WithError(err).Warn("Could not clean up VolumeGroupSnapshots")
 	}

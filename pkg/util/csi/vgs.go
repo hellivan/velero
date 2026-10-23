@@ -142,6 +142,24 @@ func ListVGSClasses(ctx context.Context, c client.Client) (*volumegroupsnapshotv
 	return out, nil
 }
 
+// GetVGSClass gets a VolumeGroupSnapshotClass by name.
+func GetVGSClass(ctx context.Context, c client.Client, name string) (*volumegroupsnapshotv1.VolumeGroupSnapshotClass, error) {
+	gv, err := ResolveVGSGroupVersion(c.RESTMapper())
+	if err != nil {
+		return nil, err
+	}
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(gv.WithKind(kindVGSClass))
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, u); err != nil {
+		return nil, err
+	}
+	out := &volumegroupsnapshotv1.VolumeGroupSnapshotClass{}
+	if err := fromUnstructured(u, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ---- VolumeGroupSnapshot (namespaced) ----
 
 // CreateVGS creates a VolumeGroupSnapshot and returns the created object.
