@@ -23,6 +23,7 @@ import (
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubeerrs "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,9 +36,20 @@ import (
 // CleanupBackupVolumeGroupSnapshots removes group snapshot API objects associated
 // with a Backup. Cleanup is idempotent and errors are returned to the caller so
 // normal Backup reconciliation or offline deletion cleanup can report them.
+//
+// The VolumeGroupSnapshotContent is retained, because the backup owns the group
+// snapshot on the storage, unless the backup is being deleted. Then it is set to
+// Delete, which makes the CSI sidecar call DeleteVolumeGroupSnapshot with the
+// complete member list once the VolumeGroupSnapshot is deleted. The member
+// VolumeSnapshotContent objects are deleted after the group.
 func CleanupBackupVolumeGroupSnapshots(ctx context.Context, backup *velerov1.Backup, client crclient.Client, log logrus.FieldLogger) error {
 	if backup.UID == "" {
 		return nil
+	}
+
+	contentPolicy := snapshotv1.VolumeSnapshotContentRetain
+	if backup.Status.Phase == velerov1.BackupPhaseDeleting {
+		contentPolicy = snapshotv1.VolumeSnapshotContentDelete
 	}
 
 	var cleanupErrs []error
@@ -56,7 +68,7 @@ func CleanupBackupVolumeGroupSnapshots(ctx context.Context, backup *velerov1.Bac
 	if err == nil {
 		for i := range contents.Items {
 			content := &contents.Items[i]
-			if err := retainAndDeleteVGSC(ctx, client, content.Name, nil, false); err != nil {
+			if err := setPolicyAndDeleteVGSC(ctx, client, content.Name, contentPolicy, nil, false); err != nil {
 				cleanupErrs = append(cleanupErrs, err)
 			} else {
 				processedContents[content.Name] = struct{}{}
@@ -82,15 +94,19 @@ func CleanupBackupVolumeGroupSnapshots(ctx context.Context, backup *velerov1.Bac
 	if err := client.List(ctx, memberContents, crclient.MatchingLabels(map[string]string{velerov1.BackupUIDLabel: string(backup.UID)})); err != nil {
 		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "listing backup VolumeSnapshotContents"))
 	}
-	// VGS members skip individual finalization while the parent exists. Retain
-	// their backend snapshots before VGS deletion even if a driver omitted the
-	// member VolumeGroupSnapshotHandle status field.
+	// VGS members skip individual finalization while the parent exists. Set
+	// their contents to Retain before VGS deletion, so the CSI sidecar never
+	// calls DeleteSnapshot for a member, even if a driver omitted the member
+	// VolumeGroupSnapshotHandle status field. Members are only deleted from the
+	// storage through their group.
 	memberRetentionFailed := false
+	var memberContentsToDelete []string
 	for i := range memberContents.Items {
 		content := &memberContents.Items[i]
-		if _, isMember := memberContentNames[content.Name]; !isMember {
+		if !isVGSMemberContent(content, memberContentNames) {
 			continue
 		}
+		memberContentsToDelete = append(memberContentsToDelete, content.Name)
 		if content.Spec.DeletionPolicy == snapshotv1.VolumeSnapshotContentRetain {
 			continue
 		}
@@ -125,7 +141,7 @@ func CleanupBackupVolumeGroupSnapshots(ctx context.Context, backup *velerov1.Bac
 						ref := content.Spec.VolumeGroupSnapshotRef
 						if ref.UID != group.UID || ref.Name != group.Name || ref.Namespace != group.Namespace {
 							cleanupErrs = append(cleanupErrs, errors.Errorf("VolumeGroupSnapshotContent %s is not bound to %s/%s", content.Name, group.Namespace, group.Name))
-						} else if err := retainAndDeleteVGSC(ctx, client, contentName, backup, true); err != nil {
+						} else if err := setPolicyAndDeleteVGSC(ctx, client, contentName, contentPolicy, backup, true); err != nil {
 							cleanupErrs = append(cleanupErrs, err)
 							continue
 						}
@@ -142,10 +158,34 @@ func CleanupBackupVolumeGroupSnapshots(ctx context.Context, backup *velerov1.Bac
 			}
 		}
 	}
+
+	// The CSI sidecar does not remove Retain member contents, so delete the API
+	// objects once the group is gone. This only drops the objects; the storage
+	// snapshots belong to the group. The status handle keeps them discoverable
+	// on retries, once the member VolumeSnapshots are gone.
+	if len(cleanupErrs) == 0 {
+		for _, name := range memberContentsToDelete {
+			content := &snapshotv1.VolumeSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			if err := client.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
+				cleanupErrs = append(cleanupErrs, errors.Wrapf(err, "deleting VolumeSnapshotContent %s", name))
+			}
+		}
+	}
 	return kubeerrs.NewAggregate(cleanupErrs)
 }
 
-func retainAndDeleteVGSC(ctx context.Context, client crclient.Client, contentName string, backup *velerov1.Backup, labelContent bool) error {
+// isVGSMemberContent reports whether a content belongs to a group snapshot,
+// either because its VolumeSnapshot is a group member or because the CSI
+// sidecar recorded the group handle in its status.
+func isVGSMemberContent(content *snapshotv1.VolumeSnapshotContent, memberContentNames map[string]struct{}) bool {
+	if _, ok := memberContentNames[content.Name]; ok {
+		return true
+	}
+	return content.Status != nil && content.Status.VolumeGroupSnapshotHandle != nil
+}
+
+func setPolicyAndDeleteVGSC(ctx context.Context, client crclient.Client, contentName string,
+	policy snapshotv1.DeletionPolicy, backup *velerov1.Backup, labelContent bool) error {
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		content, err := GetVGSC(ctx, client, contentName)
 		if err != nil {
@@ -160,14 +200,14 @@ func retainAndDeleteVGSC(ctx context.Context, client crclient.Client, contentNam
 				velerov1.BackupUIDLabel:  string(backup.UID),
 			})
 		}
-		content.Spec.DeletionPolicy = snapshotv1.VolumeSnapshotContentRetain
+		content.Spec.DeletionPolicy = policy
 		if _, err := UpdateVGSC(ctx, client, content); err != nil {
 			return err
 		}
 		return nil
 	})
 	if err != nil {
-		return errors.Wrapf(err, "retaining VolumeGroupSnapshotContent %s", contentName)
+		return errors.Wrapf(err, "setting deletion policy of VolumeGroupSnapshotContent %s", contentName)
 	}
 	if err := DeleteVGSC(ctx, client, contentName); err != nil && !apierrors.IsNotFound(err) {
 		return errors.Wrapf(err, "deleting VolumeGroupSnapshotContent %s", contentName)

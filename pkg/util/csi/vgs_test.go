@@ -26,7 +26,9 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
@@ -212,12 +214,81 @@ func TestCleanupBackupVolumeGroupSnapshots(t *testing.T) {
 	require.Error(t, err)
 	_, err = csi.GetVGSC(t.Context(), client, processedContent.Name)
 	require.Error(t, err)
-	updatedMemberContent := &snapshotv1.VolumeSnapshotContent{}
-	require.NoError(t, client.Get(t.Context(), crclient.ObjectKeyFromObject(memberContent), updatedMemberContent))
-	require.Equal(t, snapshotv1.VolumeSnapshotContentRetain, updatedMemberContent.Spec.DeletionPolicy)
+	// The member content object is removed; its storage snapshot belongs to the
+	// retained group.
+	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), crclient.ObjectKeyFromObject(memberContent), &snapshotv1.VolumeSnapshotContent{})))
 	updatedOrdinaryContent := &snapshotv1.VolumeSnapshotContent{}
 	require.NoError(t, client.Get(t.Context(), crclient.ObjectKeyFromObject(ordinaryContent), updatedOrdinaryContent))
 	require.Equal(t, snapshotv1.VolumeSnapshotContentDelete, updatedOrdinaryContent.Spec.DeletionPolicy)
+}
+
+func TestCleanupBackupVolumeGroupSnapshotsDeletionPolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		phase      velerov1.BackupPhase
+		wantPolicy snapshotv1.DeletionPolicy
+	}{
+		{name: "finished backup retains the group snapshot", phase: velerov1.BackupPhaseCompleted, wantPolicy: snapshotv1.VolumeSnapshotContentRetain},
+		{name: "deleted backup deletes the group snapshot", phase: velerov1.BackupPhaseDeleting, wantPolicy: snapshotv1.VolumeSnapshotContentDelete},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backup := &velerov1.Backup{
+				ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "velero", UID: "backup-uid"},
+				Status:     velerov1.BackupStatus{Phase: tc.phase},
+			}
+			contentName := "group-content"
+			group := &volumegroupsnapshotv1.VolumeGroupSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "group", Namespace: "app", UID: "group-uid", Labels: map[string]string{velerov1.BackupUIDLabel: "backup-uid"}},
+				Status:     &volumegroupsnapshotv1.VolumeGroupSnapshotStatus{BoundVolumeGroupSnapshotContentName: &contentName},
+			}
+			content := &volumegroupsnapshotv1.VolumeGroupSnapshotContent{
+				ObjectMeta: metav1.ObjectMeta{Name: contentName, Labels: map[string]string{velerov1.BackupUIDLabel: "backup-uid"}},
+				Spec: volumegroupsnapshotv1.VolumeGroupSnapshotContentSpec{
+					DeletionPolicy:         snapshotv1.VolumeSnapshotContentRetain,
+					VolumeGroupSnapshotRef: corev1api.ObjectReference{Name: group.Name, Namespace: group.Namespace, UID: group.UID},
+				},
+			}
+			// The VolumeSnapshot is already gone (a retry): the member must be found through its status.
+			groupHandle := "group-handle"
+			member := &snapshotv1.VolumeSnapshotContent{
+				ObjectMeta: metav1.ObjectMeta{Name: "member-content", Labels: map[string]string{velerov1.BackupUIDLabel: "backup-uid"}},
+				Spec:       snapshotv1.VolumeSnapshotContentSpec{DeletionPolicy: snapshotv1.VolumeSnapshotContentDelete},
+				Status:     &snapshotv1.VolumeSnapshotContentStatus{VolumeGroupSnapshotHandle: &groupHandle},
+			}
+			ordinary := &snapshotv1.VolumeSnapshotContent{
+				ObjectMeta: metav1.ObjectMeta{Name: "ordinary-content", Labels: map[string]string{velerov1.BackupUIDLabel: "backup-uid"}},
+				Spec:       snapshotv1.VolumeSnapshotContentSpec{DeletionPolicy: snapshotv1.VolumeSnapshotContentDelete},
+			}
+			base := velerotest.NewFakeControllerRuntimeClientWithVGS(t, backup, group, content, member, ordinary)
+			client := &policyRecordingClient{Client: base}
+
+			require.NoError(t, csi.CleanupBackupVolumeGroupSnapshots(t.Context(), backup, client, logrus.New()))
+			require.Equal(t, []snapshotv1.DeletionPolicy{tc.wantPolicy}, client.vgscPoliciesAtDelete)
+			require.True(t, apierrors.IsNotFound(client.Get(t.Context(), crclient.ObjectKeyFromObject(member), &snapshotv1.VolumeSnapshotContent{})))
+			require.NoError(t, client.Get(t.Context(), crclient.ObjectKeyFromObject(ordinary), &snapshotv1.VolumeSnapshotContent{}))
+
+			// A second run has nothing left to do.
+			require.NoError(t, csi.CleanupBackupVolumeGroupSnapshots(t.Context(), backup, client, logrus.New()))
+		})
+	}
+}
+
+// policyRecordingClient records the deletion policy of every VolumeGroupSnapshotContent when it is deleted.
+type policyRecordingClient struct {
+	crclient.Client
+	vgscPoliciesAtDelete []snapshotv1.DeletionPolicy
+}
+
+func (c *policyRecordingClient) Delete(ctx context.Context, obj crclient.Object, opts ...crclient.DeleteOption) error {
+	if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == "VolumeGroupSnapshotContent" {
+		current := u.DeepCopy()
+		if err := c.Client.Get(ctx, crclient.ObjectKeyFromObject(u), current); err == nil {
+			policy, _, _ := unstructured.NestedString(current.Object, "spec", "deletionPolicy")
+			c.vgscPoliciesAtDelete = append(c.vgscPoliciesAtDelete, snapshotv1.DeletionPolicy(policy))
+		}
+	}
+	return c.Client.Delete(ctx, obj, opts...)
 }
 
 func TestCleanupBackupVolumeGroupSnapshotsErrors(t *testing.T) {
@@ -235,7 +306,7 @@ func TestCleanupBackupVolumeGroupSnapshotsErrors(t *testing.T) {
 	}
 	t.Run("update VGSC", func(t *testing.T) {
 		client := &failingVGSClient{Client: velerotest.NewFakeControllerRuntimeClientWithVGS(t, backup, content), updateErr: errors.New("update failed")}
-		require.ErrorContains(t, csi.CleanupBackupVolumeGroupSnapshots(t.Context(), backup, client, logrus.New()), "retaining VolumeGroupSnapshotContent")
+		require.ErrorContains(t, csi.CleanupBackupVolumeGroupSnapshots(t.Context(), backup, client, logrus.New()), "setting deletion policy of VolumeGroupSnapshotContent")
 	})
 
 	t.Run("delete VGSC", func(t *testing.T) {
